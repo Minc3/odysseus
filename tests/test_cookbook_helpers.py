@@ -393,21 +393,32 @@ def test_llama_cpp_linux_bootstrap_cuda_cmake_present_when_cudart_found():
 
 
 def test_llama_cpp_linux_bootstrap_nvcc_without_cudart_warns_and_falls_back():
-    """When nvcc exists but cudart is absent, the script must warn and use CPU-only cmake."""
+    """When nvcc exists but cudart is absent, the script must warn and route through
+    the Vulkan-or-CPU fallback rather than going straight to a CPU-only build."""
     runner_lines = []
     _append_llama_cpp_linux_accel_build_lines(runner_lines)
     script = "\n".join(runner_lines)
 
-    assert 'WARNING: nvcc found but CUDA runtime (libcudart.so) is not visible — building llama-server for CPU only.' in script
-    assert 'GPU inference will not be available for this llama.cpp build.' in script
+    assert 'WARNING: nvcc found but CUDA runtime (libcudart.so) is not visible — trying Vulkan, otherwise CPU.' in script
     assert 'libcudart is installed' in script
-    # The CPU-only cmake fallback must appear inside the nvcc branch (before the
-    # outer else that handles no-GPU-toolchain). Verify it appears at least once
-    # before the outer "no HIP/CUDA toolchain" warning.
-    cpu_cmake = 'cmake -B build -DCMAKE_BUILD_TYPE=Release &&'
-    no_toolchain_warn = 'WARNING: no HIP/CUDA toolchain found'
-    assert cpu_cmake in script
-    assert script.index(cpu_cmake) < script.index(no_toolchain_warn)
+    # The nvcc-without-cudart branch must defer to the shared Vulkan/CPU fallback.
+    assert '_odysseus_build_llama_vulkan_or_cpu' in script
+
+
+def test_llama_cpp_linux_bootstrap_builds_vulkan_before_cpu():
+    """Vulkan is preferred over a CPU-only build when its toolchain (glslc) is present."""
+    runner_lines = []
+    _append_llama_cpp_linux_accel_build_lines(runner_lines)
+    script = "\n".join(runner_lines)
+
+    # Vulkan is gated on glslc and produces a GGML_VULKAN build.
+    assert 'command -v glslc &>/dev/null' in script
+    assert 'cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON' in script
+    assert 'Vulkan (GPU) support' in script
+    # Preference order: HIP → CUDA → Vulkan → CPU.
+    assert script.index('DGGML_HIP=ON') < script.index('DGGML_CUDA=ON') < script.index('DGGML_VULKAN=ON')
+    # The Vulkan cmake must precede the plain CPU-only cmake within the helper.
+    assert script.index('DGGML_VULKAN=ON') < script.index('cmake -B build -DCMAKE_BUILD_TYPE=Release &&')
 
 
 def test_llama_cpp_linux_bootstrap_keeps_cpu_fallback_when_no_gpu_toolchain():
@@ -415,8 +426,8 @@ def test_llama_cpp_linux_bootstrap_keeps_cpu_fallback_when_no_gpu_toolchain():
     _append_llama_cpp_linux_accel_build_lines(runner_lines)
     script = "\n".join(runner_lines)
 
-    assert 'WARNING: no HIP/CUDA toolchain found — building llama-server for CPU only.' in script
-    assert 'Install ROCm for AMD GPUs or vLLM/CUDA tooling for NVIDIA' in script
+    assert 'WARNING: no HIP/CUDA/Vulkan toolchain found — building llama-server for CPU only.' in script
+    assert 'Install ROCm (AMD), CUDA tooling (NVIDIA), or the Vulkan SDK' in script
 
 
 def test_llama_cpp_rebuild_cmd_clears_cached_build_paths():

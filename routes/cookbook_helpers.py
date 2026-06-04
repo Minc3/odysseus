@@ -544,6 +544,11 @@ def _append_llama_cpp_linux_accel_build_lines(runner_lines: list[str]) -> None:
     Cookbook already detects AMD GPUs elsewhere, but the llama.cpp bootstrap used
     to hard-wire CUDA on Linux. That made ROCm hosts attempt a CUDA configure and
     fail with "CUDA Toolkit not found" instead of building with HIP.
+
+    Accelerator preference is HIP → CUDA → Vulkan → CPU. Vulkan is a vendor-neutral
+    GPU backend (works on AMD, NVIDIA and Intel), so when neither a ROCm nor a CUDA
+    toolchain is usable we still build with GPU support whenever the Vulkan build
+    tools (``glslc``) are present, instead of dropping straight to a CPU-only build.
     """
     # Detect pip-installed nvcc (from vLLM/nvidia CUDA wheels) and put it on PATH
     # so cmake's CUDA configure can find it. We keep this after the ROCm/HIP
@@ -555,6 +560,21 @@ def _append_llama_cpp_linux_accel_build_lines(runner_lines: list[str]) -> None:
     # rm -rf build so a prior poisoned CMakeCache.txt (e.g. from a failed CUDA
     # or HIP attempt) doesn't cause the next configure to reuse stale settings.
     runner_lines.append('    cd ~/llama.cpp && rm -rf build')
+    # Shared fallback used whenever no usable ROCm/CUDA toolchain is found: build
+    # with Vulkan if its shader compiler (glslc, shipped by the Vulkan SDK /
+    # shaderc) is available — that gives vendor-neutral GPU acceleration on AMD,
+    # NVIDIA and Intel without a full CUDA/ROCm install — otherwise CPU only.
+    runner_lines.append('    _odysseus_build_llama_vulkan_or_cpu() {')
+    runner_lines.append('      if command -v glslc &>/dev/null; then')
+    runner_lines.append('        echo "[odysseus] Vulkan toolchain (glslc) found — building llama-server with Vulkan (GPU) support..."')
+    runner_lines.append('        cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON && cmake --build build -j"$NPROC" --target llama-server && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server')
+    runner_lines.append('      else')
+    runner_lines.append('        echo "[odysseus] WARNING: no HIP/CUDA/Vulkan toolchain found — building llama-server for CPU only."')
+    runner_lines.append('        echo "[odysseus]   GPU inference will not be available for this llama.cpp build."')
+    runner_lines.append('        echo "[odysseus]   Install ROCm (AMD), CUDA tooling (NVIDIA), or the Vulkan SDK (glslc, e.g. the shaderc/vulkan-tools packages) for any GPU, then re-launch this serve task."')
+    runner_lines.append('        cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$NPROC" --target llama-server && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server')
+    runner_lines.append('      fi')
+    runner_lines.append('    }')
     runner_lines.append('    if command -v hipconfig &>/dev/null || [ -d /opt/rocm ] || [ -n "$ROCM_PATH" ] || [ -n "$HIP_PATH" ]; then')
     runner_lines.append('      if command -v hipconfig &>/dev/null; then')
     runner_lines.append('        export HIPCXX="${HIPCXX:-$(hipconfig -l)/clang}"')
@@ -581,16 +601,12 @@ def _append_llama_cpp_linux_accel_build_lines(runner_lines: list[str]) -> None:
     runner_lines.append('        echo "[odysseus] CUDA nvcc + cudart found — building llama-server with CUDA (GPU) support..."')
     runner_lines.append('        cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON && cmake --build build -j"$NPROC" --target llama-server && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server')
     runner_lines.append('      else')
-    runner_lines.append('        echo "[odysseus] WARNING: nvcc found but CUDA runtime (libcudart.so) is not visible — building llama-server for CPU only."')
-    runner_lines.append('        echo "[odysseus]   GPU inference will not be available for this llama.cpp build."')
-    runner_lines.append('        echo "[odysseus]   Ensure libcudart is installed (e.g. cuda-runtime package) and visible via ldconfig or CUDA_HOME."')
-    runner_lines.append('        cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$NPROC" --target llama-server && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server')
+    runner_lines.append('        echo "[odysseus] WARNING: nvcc found but CUDA runtime (libcudart.so) is not visible — trying Vulkan, otherwise CPU."')
+    runner_lines.append('        echo "[odysseus]   For CUDA support, ensure libcudart is installed (e.g. cuda-runtime package) and visible via ldconfig or CUDA_HOME, then rebuild."')
+    runner_lines.append('        _odysseus_build_llama_vulkan_or_cpu')
     runner_lines.append('      fi')
     runner_lines.append('    else')
-    runner_lines.append('      echo "[odysseus] WARNING: no HIP/CUDA toolchain found — building llama-server for CPU only."')
-    runner_lines.append('      echo "[odysseus]   GPU inference will not be available for this llama.cpp build."')
-    runner_lines.append('      echo "[odysseus]   Install ROCm for AMD GPUs or vLLM/CUDA tooling for NVIDIA, then re-launch this serve task."')
-    runner_lines.append('      cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$NPROC" --target llama-server && ln -sf ~/llama.cpp/build/bin/llama-server ~/bin/llama-server')
+    runner_lines.append('      _odysseus_build_llama_vulkan_or_cpu')
     runner_lines.append('    fi')
 
 
@@ -599,7 +615,7 @@ def _llama_cpp_rebuild_cmd() -> str:
 
     Removes the cached ``llama-server`` symlink and the ``~/llama.cpp/build``
     directory so the next llama.cpp serve recompiles from source, picking up a
-    CUDA or HIP toolchain if one is now available. The serve bootstrap only
+    CUDA, HIP or Vulkan toolchain if one is now available. The serve bootstrap only
     builds when ``llama-server`` is missing from PATH, so without this an
     existing CPU-only build is reused forever. It deliberately installs and
     downloads nothing; the rebuild itself happens on the next serve.
@@ -610,7 +626,7 @@ def _llama_cpp_rebuild_cmd() -> str:
         'rm -rf "$HOME/llama.cpp/build" && '
         'echo "[odysseus] Cleared the cached llama.cpp build. '
         'Re-launch the serve task to rebuild llama-server from source '
-        '(CUDA or HIP will be used if a toolchain is now available)."'
+        '(CUDA, HIP or Vulkan will be used if a toolchain is now available)."'
     )
 
 
