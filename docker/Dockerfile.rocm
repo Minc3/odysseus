@@ -1,0 +1,96 @@
+# ROCm/HIP image for serving GGUF models on AMD GPUs via Cookbook's llama.cpp.
+#
+# Why this exists: the default slim image (../Dockerfile) ships no ROCm, so
+# Cookbook's first-launch llama.cpp build falls through to its CPU-only branch
+# (routes/cookbook_helpers.py) and `--gpu-layers` is silently ignored.
+#
+# This image bakes a HIP-enabled `llama-server` into /usr/local/bin. Cookbook's
+# serve bootstrap uses `command -v llama-server` (routes/cookbook_routes.py) and
+# skips its own source build when one is already on PATH — so the GPU binary
+# built here is used as-is, no runtime recompile and no Python changes.
+#
+# Build for a different GPU by overriding GPU_TARGETS (see the gfx map below).
+# Enable via .env:
+#   COMPOSE_FILE=docker-compose.yml:docker/gpu.amd-rocm.yml
+#   RENDER_GID=<numeric output of: getent group render | cut -d: -f3>
+#   AMDGPU_TARGETS=gfx1201        # optional; default below targets the R9700
+
+# ROCm userspace base (hipcc, rocBLAS, hipBLAS, HIP runtime). gfx1201 (RDNA4,
+# Radeon AI PRO R9700 / RX 9070) needs ROCm >= 6.4.1. Override at build time:
+#   docker build --build-arg ROCM_IMAGE=rocm/dev-ubuntu-24.04:6.4.2-complete ...
+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:6.4.1-complete
+FROM ${ROCM_IMAGE}
+
+# AMD GPU architecture(s) to compile HIP kernels for. Multiple are ';'-separated
+# (e.g. "gfx1100;gfx1201") but each one lengthens the build. Common targets:
+#   gfx1201 = RX 9070 / Radeon AI PRO R9700 (RDNA4)
+#   gfx1200 = RX 9060 XT (RDNA4)
+#   gfx1100 = RX 7900 XTX/XT (RDNA3)
+#   gfx1030 = RX 6800/6900 (RDNA2)
+ARG GPU_TARGETS=gfx1201
+
+# llama.cpp revision to build. Pin to a tag/commit for reproducible images.
+ARG LLAMA_CPP_REF=master
+
+# Build + runtime deps. tmux/openssh-client/gosu/nodejs/npm mirror ../Dockerfile
+# (Cookbook downloads, remote serves, the browser MCP, and the privilege-drop
+# entrypoint). git/cmake/build-essential build llama.cpp. python3-pip + the
+# is-python3 shim give us a `python`/`pip` on Ubuntu's externally-managed 3.12.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    curl \
+    git \
+    nodejs \
+    npm \
+    tmux \
+    openssh-client \
+    gosu \
+    python3 \
+    python3-pip \
+    python3-venv \
+    python-is-python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build a HIP-enabled llama-server and install it onto the system PATH.
+# BUILD_SHARED_LIBS=OFF yields a self-contained binary (no loose libggml*.so to
+# place); it still dynamically links the ROCm libs already present in the base
+# image. LLAMA_CURL=OFF drops the libcurl dep — Cookbook downloads models itself
+# and serves them by local path, so the server's own -hf fetch isn't needed.
+RUN git clone --depth 1 --branch "${LLAMA_CPP_REF}" \
+        https://github.com/ggml-org/llama.cpp /opt/llama.cpp \
+    && cd /opt/llama.cpp \
+    && cmake -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_HIP=ON \
+        -DAMDGPU_TARGETS="${GPU_TARGETS}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DLLAMA_CURL=OFF \
+    && cmake --build build -j"$(nproc)" --target llama-server \
+    && install -m 0755 build/bin/llama-server /usr/local/bin/llama-server \
+    && rm -rf /opt/llama.cpp \
+    && llama-server --version
+
+WORKDIR /app
+
+# Install Python deps first (layer cache). --break-system-packages: Ubuntu 24.04
+# marks system Python as externally-managed (PEP 668); this is the app image's
+# own environment, so installing into it is intended.
+COPY requirements.txt .
+RUN pip install --no-cache-dir --break-system-packages -r requirements.txt
+
+# Copy app code
+COPY . .
+
+# Create data directory (mount a volume here for persistence)
+RUN mkdir -p data logs services/cache/search
+
+# Same privilege-dropping entrypoint as the slim image: drops to PUID/PGID and
+# repairs ownership on the bind-mounted /app/data and /app/logs.
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+EXPOSE 7000
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "7000"]

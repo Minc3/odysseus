@@ -1,0 +1,32 @@
+# AMD ROCm GPU overlay — builds the ROCm image AND passes the GPU through.
+#
+# Unlike docker/gpu.amd.yml (passthrough only, on the slim CPU image), this
+# overlay swaps in docker/Dockerfile.rocm, which bakes a HIP-enabled
+# llama-server into the image. Cookbook then serves GGUF models on the GPU
+# instead of silently building a CPU-only llama.cpp.
+#
+# Enable by setting COMPOSE_FILE in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker/gpu.amd-rocm.yml
+#   RENDER_GID=<numeric output of: getent group render | cut -d: -f3>
+#   AMDGPU_TARGETS=gfx1201   # optional; gfx target to compile for (see Dockerfile)
+#
+# Requires ROCm-capable amdgpu drivers on the host (kfd + DRI devices) and the
+# Docker user in the `video` and `render` groups. Diagnose with:
+#   scripts/check-docker-amd-gpu.sh
+#
+# After (re)building, confirm the GPU build is in use:
+#   docker compose exec odysseus llama-server --version   # links ROCm, not CPU-only
+services:
+  odysseus:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.rocm
+      args:
+        # gfx target for the baked-in llama-server. Override via .env.
+        GPU_TARGETS: ${AMDGPU_TARGETS:-gfx1201}
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+      - ${RENDER_GID:-render}
