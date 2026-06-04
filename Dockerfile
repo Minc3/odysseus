@@ -20,6 +20,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gosu \
     && rm -rf /var/lib/apt/lists/*
 
+# Optional Vulkan GPU support for the Cookbook llama.cpp build. Off by default to
+# keep the image slim; enable with --build-arg INSTALL_VULKAN=1 (the
+# docker/vulkan.gpu.amd.yml overlay sets this). Installs the Vulkan loader +
+# headers and the glslc shader compiler so the source build can use
+# -DGGML_VULKAN=ON, plus the Mesa RADV driver so AMD/Intel GPUs are visible at
+# runtime. vulkan-tools ships vulkaninfo for diagnosing passthrough.
+ARG INSTALL_VULKAN=0
+RUN if [ "$INSTALL_VULKAN" = "1" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends \
+            libvulkan-dev \
+            glslc \
+            mesa-vulkan-drivers \
+            vulkan-tools \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 WORKDIR /app
 
 # Install Python deps first (layer cache)

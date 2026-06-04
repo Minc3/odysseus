@@ -1,0 +1,30 @@
+# AMD GPU (Vulkan) overlay. Builds the Odysseus image with Vulkan support and
+# passes the host AMD GPU through to the container, so Cookbook's llama.cpp
+# build compiles with -DGGML_VULKAN=ON and serves on the GPU via the Mesa RADV
+# driver. Vulkan is vendor-neutral and does NOT require the ROCm stack — use
+# this when you want GPU llama.cpp without installing ROCm userspace.
+#
+# Enable by setting COMPOSE_FILE in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker/vulkan.gpu.amd.yml
+#   RENDER_GID=<numeric output of: getent group render | cut -d: -f3>
+#
+# Then (re)build so the Vulkan build deps land in the image — this overlay only
+# takes effect on a fresh build, not an existing cached image:
+#   docker compose build
+#   docker compose up -d
+#
+# Requires the host kernel amdgpu driver and DRI render nodes (/dev/dri). The
+# host user running Docker must be in the `video` and `render` groups. Unlike
+# the ROCm overlay (docker/gpu.amd.yml) this does NOT need /dev/kfd — that node
+# is for ROCm/HIP compute, which Vulkan does not use.
+services:
+  odysseus:
+    build:
+      context: .
+      args:
+        INSTALL_VULKAN: "1"
+    devices:
+      - /dev/dri
+    group_add:
+      - video
+      - ${RENDER_GID:-render}
